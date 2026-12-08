@@ -1,0 +1,113 @@
+---
+name: Checksum read completion validation
+on:
+  push:
+    branches: [ci/checksum-validation]
+  workflow_dispatch:
+permissions:
+  contents: read
+
+env:
+  FLYSYSTEM_AWS_S3_KEY: '${{ secrets.FLYSYSTEM_AWS_S3_KEY }}'
+  FLYSYSTEM_AWS_S3_SECRET: '${{ secrets.FLYSYSTEM_AWS_S3_SECRET }}'
+  FLYSYSTEM_AWS_S3_BUCKET: '${{ secrets.FLYSYSTEM_AWS_S3_BUCKET }}'
+  MONGODB_URI: 'mongodb://127.0.0.1:27017/'
+  FLYSYSTEM_TEST_DANGEROUS_THINGS: "yes"
+  FLYSYSTEM_TEST_SFTP: "yes"
+
+jobs:
+  phpunit:
+    name: PHPUnit tests on ${{ matrix.php }} ${{ matrix.composer-flags }}
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        php: [ '8.2', '8.3', '8.4', '8.5', '8.6' ]
+        composer-flags: [ '' ]
+        experimental: [false]
+        phpstan: [true]
+        phpunit-flags: [ '--coverage-text' ]
+        include:
+          # Only one phpseclib major can be installed at a time. The runs above resolve
+          # phpseclib 4 (src/PhpseclibV4), this one keeps src/PhpseclibV3 covered.
+          - php: '8.2'
+            composer-flags: '--with phpseclib/phpseclib:^3.0.36'
+            experimental: false
+            phpstan: true
+            phpunit-flags: '--coverage-text'
+#        include:
+#          - php: '8.2'
+#            experimental: false
+#            phpstan: false
+#            phpunit-flags: '--no-coverage'
+#          - php: '8.3'
+#            experimental: false
+#            phpstan: false
+#            phpunit-flags: '--no-coverage'
+#          - php: '8.4'
+#            experimental: false
+#            phpstan: false
+#            phpunit-flags: '--no-coverage'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f6024b09753c5ed24f58abaebf390a5ec6bbea22
+          fetch-depth: 0
+      - run: git rev-parse HEAD
+      - run: docker compose -f docker-compose.yml up -d
+      - name: Start an SSH Agent
+        uses: frankdejonge/use-ssh-agent@1.1.0
+      - run: chmod 0400 ./test_files/sftp/id_*
+      - id: ssh_agent
+        run: ssh-add ./test_files/sftp/id_rsa
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: mongodb
+          coverage: pcov
+          tools: composer:v2
+      - run: composer update --no-progress ${{ matrix.composer-flags }}
+      - run: php test_files/wait_for_sftp.php
+      - run: php test_files/wait_for_ftp.php 2121
+      - run: php test_files/wait_for_ftp.php 2122
+      - name: Verify incomplete reads against the base checksum code
+        run: |
+          cp src/CalculateChecksumFromStream.php /tmp/checksum-fixed.php
+          trap 'cp /tmp/checksum-fixed.php src/CalculateChecksumFromStream.php' EXIT
+          git show 53fd5d4aa1946d00b12406ad21743146b952aa79:src/CalculateChecksumFromStream.php > src/CalculateChecksumFromStream.php
+          set +e
+          vendor/bin/phpunit --log-junit checksum-base.xml src/CalculateChecksumFromStreamTest.php
+          result=$?
+          set -e
+          test "$result" -ne 0
+          python3 - <<'VERIFY'
+          import xml.etree.ElementTree as ET
+          cases = ET.parse('checksum-base.xml').findall('.//testcase')
+          failures = [c for c in cases if c.find('failure') is not None]
+          assert len(cases) == 10, len(cases)
+          assert len(failures) == 4, len(failures)
+          assert not any(c.find('error') is not None or c.find('skipped') is not None for c in cases)
+          assert all('UnableToProvideChecksum' in ''.join(c.itertext()) for c in failures)
+          print('Base checksum code: 4 partial-read failures reproduced; 6 complete-stream controls passed.')
+          VERIFY
+      - name: Verify corrected checksums
+        run: vendor/bin/phpunit --log-junit checksum-fixed.xml src/CalculateChecksumFromStreamTest.php
+      - run: COMPOSER_OPTS='${{ matrix.composer-flags }}' vendor/bin/phpunit ${{ matrix.phpunit-flags }} --log-junit full.xml
+      - run: vendor/bin/phpstan analyse
+        if: ${{ matrix.phpstan }}
+      - run: vendor/bin/php-cs-fixer fix --diff --dry-run
+        continue-on-error: true
+        if: ${{ matrix.php == '8.0' }}
+
+      - name: Check the changed PHP files against the project style
+        run: vendor/bin/php-cs-fixer fix --diff --dry-run --config=.php-cs-fixer.dist.php src/CalculateChecksumFromStream.php src/CalculateChecksumFromStreamTest.php
+        if: ${{ matrix.php == '8.2' && matrix.composer-flags == '' }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: checksum-${{ matrix.php }}-${{ matrix.composer-flags == '' && 'default' || 'phpseclib3' }}
+          path: |
+            checksum-base.xml
+            checksum-fixed.xml
+            full.xml
