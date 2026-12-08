@@ -3,6 +3,7 @@ name: Checksum read completion validation
 on:
   push:
     branches: [ci/checksum-validation]
+    paths: [.github/workflows/checksum-validation.yml]
   workflow_dispatch:
 permissions:
   contents: read
@@ -52,7 +53,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: f6024b09753c5ed24f58abaebf390a5ec6bbea22
+          ref: 35629d2d657496bbfbeef7b83386f8da54ccf89f
           fetch-depth: 0
       - run: git rev-parse HEAD
       - run: docker compose -f docker-compose.yml up -d

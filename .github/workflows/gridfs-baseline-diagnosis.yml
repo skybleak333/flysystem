@@ -1,0 +1,78 @@
+name: GridFS baseline diagnosis
+on:
+  push:
+    branches: [ci/checksum-validation]
+    paths: [.github/workflows/gridfs-baseline-diagnosis.yml]
+permissions:
+  contents: read
+jobs:
+  baseline:
+    runs-on: ubuntu-latest
+    services:
+      mongo:
+        image: mongo:7
+        ports: ['27017:27017']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 53fd5d4aa1946d00b12406ad21743146b952aa79
+      - run: git rev-parse HEAD
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.6'
+          extensions: mongodb
+          coverage: none
+          tools: composer:v2
+      - run: composer update --no-progress
+      - name: Observe copy collisions on the untouched base
+        run: |
+          php <<'PHP'
+          <?php
+          require 'vendor/autoload.php';
+          $client = new MongoDB\Client('mongodb://127.0.0.1:27017/');
+          $database = $client->selectDatabase('checksum_gridfs_baseline_probe');
+          $bucket = $database->selectGridFSBucket(['bucketName' => 'probe']);
+          $files = $database->selectCollection('probe.files');
+          $adapter = new League\Flysystem\GridFS\GridFSAdapter($bucket);
+          $config = new League\Flysystem\Config();
+          $natural = [];
+          $forced = [];
+          $describe = static function ($documents) use ($bucket): array {
+              $result = [];
+              foreach ($documents as $document) {
+                  $stream = $bucket->openDownloadStream($document['_id']);
+                  $contents = stream_get_contents($stream);
+                  fclose($stream);
+                  $result[] = ['id' => (string) $document['_id'], 'uploadDate' => (string) $document['uploadDate'], 'contents' => $contents];
+              }
+              return $result;
+          };
+          try {
+              for ($i = 0; $i < 100; $i++) {
+                  $source = 'source-' . $i . '.txt';
+                  $destination = 'destination-' . $i . '.txt';
+                  $adapter->write($source, 'new contents', $config);
+                  $adapter->write($destination, 'old contents', $config);
+                  $adapter->copy($source, $destination, $config);
+                  $actual = $adapter->read($destination);
+                  if ($actual !== 'new contents') {
+                      $natural[] = ['iteration' => $i, 'actual' => $actual, 'documents' => $describe($files->find(['filename' => $destination]))];
+                  }
+                  $files->updateMany(['filename' => $destination], ['$set' => ['uploadDate' => new MongoDB\BSON\UTCDateTime(1000)]]);
+                  $actual = $adapter->read($destination);
+                  if ($actual !== 'new contents') {
+                      $forced[] = ['iteration' => $i, 'actual' => $actual, 'documents' => $describe($files->find(['filename' => $destination]))];
+                  }
+              }
+              $result = ['base' => '53fd5d4aa1946d00b12406ad21743146b952aa79', 'iterations' => 100, 'natural_wrong_reads' => count($natural), 'forced_equal_date_wrong_reads' => count($forced), 'natural_examples' => array_slice($natural, 0, 5), 'forced_examples' => array_slice($forced, 0, 5)];
+              file_put_contents('gridfs-baseline.json', json_encode($result, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR) . "\n");
+              echo json_encode($result, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR), "\n";
+          } finally {
+              $database->drop();
+          }
+          PHP
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gridfs-baseline
+          path: gridfs-baseline.json
